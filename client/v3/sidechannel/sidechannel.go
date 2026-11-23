@@ -88,8 +88,22 @@ func AttachReadGateMarker(ctx context.Context, marker uint64) context.Context {
 // ExtractReadGateMarker parses the read-gate marker from gRPC metadata.
 // Use metadata.FromIncomingContext on the server, metadata.FromOutgoingContext
 // on the client before calling. Returns 0 if no marker is present.
+// On a server's read path, ReadGateMarkerFromIncomingContext is cheaper.
 func ExtractReadGateMarker(md metadata.MD) uint64 {
-	vals := md.Get(ReadGateMarkerMetaKey)
+	return parseReadGateMarker(md.Get(ReadGateMarkerMetaKey))
+}
+
+// ReadGateMarkerFromIncomingContext returns the read-gate marker in a server's
+// incoming gRPC metadata, or 0 if there is none. It looks up only
+// ReadGateMarkerMetaKey (metadata.FromIncomingContext copies every header) and
+// parses it as ExtractReadGateMarker does.
+func ReadGateMarkerFromIncomingContext(ctx context.Context) uint64 {
+	return parseReadGateMarker(metadata.ValueFromIncomingContext(ctx, ReadGateMarkerMetaKey))
+}
+
+// parseReadGateMarker parses the first marker value: 0 if there is none or it
+// is not a number, and math.MaxUint64 if it is out of range (strconv.ParseUint).
+func parseReadGateMarker(vals []string) uint64 {
 	if len(vals) == 0 {
 		return 0
 	}

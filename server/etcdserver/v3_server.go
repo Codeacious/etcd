@@ -43,7 +43,6 @@ import (
 	"go.etcd.io/etcd/server/v3/lease/leasehttp"
 	"go.etcd.io/etcd/server/v3/storage/mvcc"
 	"go.etcd.io/raft/v3"
-	"google.golang.org/grpc/metadata"
 )
 
 const (
@@ -1049,10 +1048,9 @@ func (s *EtcdServer) linearizableReadNotify(ctx context.Context) error {
 	// queries the switch itself for a current index.
 	switchHint, hintTerm := uint64(0), uint64(0)
 	if s.udpSideC != nil && !s.isLeader() && s.r.IsAskingForReadLease() {
-		marker := uint64(0)
-		if md, ok := metadata.FromIncomingContext(ctx); ok {
-			marker = sidechannel.ExtractReadGateMarker(md)
-		}
+		// Looks up the marker header alone; metadata.FromIncomingContext
+		// would copy every header of the request.
+		marker := sidechannel.ReadGateMarkerFromIncomingContext(ctx)
 		// 'h' is the index the switch's index for this read; the Raft log's commit index
 		// has to reach at least 'h' before the read can be served locally.
 		h, ht, err := s.udpSideC.WaitForReadGate(ctx, marker)

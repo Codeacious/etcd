@@ -34,6 +34,7 @@ import (
 	"go.etcd.io/etcd/client/pkg/v3/types"
 	"go.etcd.io/etcd/pkg/v3/httputil"
 	stats "go.etcd.io/etcd/server/v3/etcdserver/api/v2stats"
+	"go.etcd.io/raft/v3"
 	"go.etcd.io/raft/v3/raftpb"
 )
 
@@ -205,6 +206,21 @@ func (cw *streamWriter) run() {
 		case m := <-msgc:
 			if cw.udpSideC != nil {
 				cw.udpSideC.ProcessOutgoingMessage(&m)
+			}
+			// A redundant ack ask (raft.IsRedundantAckAsk) has done its job once
+			// mirrored to the switch above (assist): the holder's own answer
+			// could not reach the leader before the response to the append
+			// already in flight to it. Don't send it. Earlier messages are
+			// flushed only after an encode, so flush them here if this was the
+			// last one queued.
+			if raft.IsRedundantAckAsk(m) {
+				if len(msgc) == 0 && unflushed > 0 {
+					flusher.Flush()
+					sentBytes.WithLabelValues(cw.peerID.String()).Add(float64(unflushed))
+					unflushed = 0
+					batched = 0
+				}
+				continue
 			}
 
 			err := enc.encode(&m)

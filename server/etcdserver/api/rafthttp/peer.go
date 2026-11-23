@@ -248,6 +248,13 @@ func (p *peer) send(m raftpb.Message) {
 	}
 
 	writec, name := p.pick(m)
+	// The pipeline, used while the message stream is down, has no switch
+	// mirror, so a redundant ack ask (raft.IsRedundantAckAsk) has nothing left
+	// to do there. Drop it here, not through the full-buffer branch below,
+	// which would report the peer unreachable.
+	if name == pipelineMsg && raft.IsRedundantAckAsk(m) {
+		return
+	}
 	select {
 	case writec <- m:
 	default:

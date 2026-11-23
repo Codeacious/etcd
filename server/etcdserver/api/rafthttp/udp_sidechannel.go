@@ -54,6 +54,10 @@ const (
 	// applying a write whose boot ID is not its own (SAFE-1). It sits outside
 	// the raftpb range so it can never be mistaken for a raft message.
 	msgSwitchNack = 0x80
+
+	// relayQueueLen bounds relayc. A follower's listener rarely gets anything
+	// but read-gate traffic, so this only needs to absorb a few batches.
+	relayQueueLen = 128
 )
 
 // switchStamp is what a switch reported for a read: its register, and the
@@ -194,6 +198,16 @@ type UdpSidechannel struct {
 	// Allows setting a predicate on whether the gate should be used.
 	// Used to allow leaders to bypass the gate. nil means the gate is always used.
 	gateActive func() bool
+
+	// lio reads the listener in batches: readLoop's blocking reads and the
+	// reads' non-blocking drains (udp_sidechannel_batch_*.go). Zero means
+	// one datagram per readLoop read and no drains.
+	lio listenerIO
+	// relayc carries what a drain read from the listener that is not read-gate
+	// traffic to relayLoop (see drainListener). relayDropped (atomic) counts
+	// what was dropped because it was full.
+	relayc       chan [udpSidechannelMsgLen]byte
+	relayDropped uint64
 
 	// writeMu guards highWater and leaderTerm, which change together.
 	writeMu sync.Mutex
@@ -421,13 +435,16 @@ func NewUdpSidechannel(id types.ID, ip string, port int, magic uint16, r Raft, l
 			pendingMarkers:   make(chan readGateAsk, 256),
 			resolved:         newResolvedMarkers(),
 		},
-		raft: r,
+		raft:   r,
+		lio:    newListenerIO(conn),
+		relayc: make(chan [udpSidechannelMsgLen]byte, relayQueueLen),
 	}
 	sc.ctx, sc.cancel = context.WithCancel(context.Background())
 
 	go sc.readLoop()
 	go sc.sendLoop()
 	go sc.querySwitchIndexLoop()
+	go sc.relayLoop()
 	return sc
 }
 
@@ -444,8 +461,11 @@ func (sc *UdpSidechannel) Stop() {
 	<-sc.stopc
 }
 
+// readLoop reads the shared listener socket. On Linux each read takes every
+// datagram already queued, up to a batch, in one system call
+// (readListenerBatch); elsewhere it takes one.
 func (sc *UdpSidechannel) readLoop() {
-	buf := make([]byte, 9000)
+	b := newListenerBatch()
 	for {
 		select {
 		case <-sc.ctx.Done():
@@ -454,7 +474,7 @@ func (sc *UdpSidechannel) readLoop() {
 		default:
 		}
 
-		n, _, err := sc.conn.ReadFromUDP(buf)
+		n, err := sc.readListenerBatch(b)
 		if err != nil {
 			if netErr, ok := err.(net.Error); ok &&
 				(netErr.Timeout() || errors.Is(err, net.ErrClosed)) {
@@ -464,15 +484,101 @@ func (sc *UdpSidechannel) readLoop() {
 			continue
 		}
 
-		if n < udpSidechannelMsgLen {
-			sc.lg.Warn("received UDP sidechannel message with invalid length",
-				zap.Int("length", n))
+		for i := 0; i < n; i++ {
+			sc.handleListenerDatagram(b.datagram(i))
+		}
+	}
+}
+
+// handleListenerDatagram handles one datagram read from the shared listener.
+func (sc *UdpSidechannel) handleListenerDatagram(d []byte) {
+	if len(d) < udpSidechannelMsgLen {
+		sc.lg.Warn("received UDP sidechannel message with invalid length",
+			zap.Int("length", len(d)))
+		return
+	}
+
+	// The listener socket receives proxy MsgReadIndex and QuerySwitchIndex
+	// replies, neither of which is attributable to a peer's path.
+	sc.handleUdpSidechannelMsg(d, nil)
+}
+
+// isGateMsg reports whether m is read-gate traffic: a client's MsgReadIndex
+// stamped by the switch, or a reply to this node's own QuerySwitchIndex
+// (from == self). These are exactly the first two arms of
+// handleUdpSidechannelMsg, which return before any peer path or credit code
+// runs; keep the two in step.
+func (sc *UdpSidechannel) isGateMsg(m sidechannelMsg) bool {
+	return raftpb.MessageType(m.msgType) == raftpb.MsgReadIndex || types.ID(m.from) == sc.id
+}
+
+// listenerBatchPool holds the drains' receive buffers.
+var listenerBatchPool = sync.Pool{New: func() any { return newListenerBatch() }}
+
+// drainListener reads what is already queued on the listener socket, one batch
+// at most and without blocking, and handles it as readLoop would. A read whose
+// stamp is not in resolved yet calls it before taking the slow path: under CPU
+// pressure, a stamp can sit in the socket because readLoop has not run yet.
+//
+// Only read-gate traffic (isGateMsg) is handled here, through the same
+// handleListenerDatagram readLoop calls, so every gate check applies: magic,
+// gateActive, the client namespace (SAFE-7) and the batch incarnation (SAFE-3).
+// Anything else, i.e. a reply on a peer's path that came to the listener
+// because the path has no connected socket, goes to relayLoop, so credit
+// handling never runs on a read's goroutine.
+//
+// It runs concurrently with readLoop and with other reads' drains. The kernel
+// gives each datagram to exactly one reader, and everything the gate arms touch
+// (updateSwitchIndex, resolved, pending, releasePendingBatches) is safe for
+// concurrent use, as it already is between readLoop and the peerReadLoops.
+// Handling a datagram here rather than on readLoop only reorders it against
+// others, which the network may do anyway.
+//
+// It returns the number of datagrams it read.
+func (sc *UdpSidechannel) drainListener() int {
+	if !sc.lio.canDrain() {
+		return 0
+	}
+	b := listenerBatchPool.Get().(*listenerBatch)
+	defer listenerBatchPool.Put(b)
+	n := sc.drainListenerBatch(b)
+	for i := 0; i < n; i++ {
+		d := b.datagram(i)
+		if len(d) >= udpSidechannelMsgLen && !sc.isGateMsg(decodeSidechannelMsg(d)) {
+			sc.relay(d)
 			continue
 		}
+		sc.handleListenerDatagram(d)
+	}
+	return n
+}
 
-		// The listener socket receives proxy MsgReadIndex and QuerySwitchIndex
-		// replies, neither of which is attributable to a peer's path.
-		sc.handleUdpSidechannelMsg(buf[:n], nil)
+// relay hands relayLoop a datagram a drain read but must not handle. It never
+// blocks the read: if relayLoop is behind, the datagram is dropped, which the
+// switch protocol tolerates as it does any lost reply.
+func (sc *UdpSidechannel) relay(d []byte) {
+	// handleUdpSidechannelMsg reads only the fixed-length prefix.
+	var msg [udpSidechannelMsgLen]byte
+	copy(msg[:], d)
+	select {
+	case sc.relayc <- msg:
+	default:
+		if n := atomic.AddUint64(&sc.relayDropped, 1); n%128 == 1 {
+			sc.lg.Warn("UDP sidechannel relay queue full, dropping a datagram drained from the listener",
+				zap.Uint64("totalDropped", n))
+		}
+	}
+}
+
+// relayLoop handles what drains relay, as readLoop would have.
+func (sc *UdpSidechannel) relayLoop() {
+	for {
+		select {
+		case msg := <-sc.relayc:
+			sc.handleUdpSidechannelMsg(msg[:], nil)
+		case <-sc.ctx.Done():
+			return
+		}
 	}
 }
 
@@ -1186,6 +1292,8 @@ func MagicFromStr(s string) (uint16, error) {
 // a tagged UDP reflection of the client's own read-gate packet, or a batched
 // local query that releases it. It returns the index the switch reported and the
 // term it stamped with it; raft uses the index only in that term (SAFE-1).
+// A client marker whose stamp has already arrived returns at once
+// (claimReadyStamp).
 //
 // After ReadGateDeadlineMillis it gives up and returns MaxUint64,
 // meaning "no known switch marker for this read"; this causes a leaseholding raft follower
@@ -1203,6 +1311,9 @@ func (sc *UdpSidechannel) WaitForReadGate(ctx context.Context, marker uint64) (i
 		// namespace is never accepted from a reflected client marker, so the two
 		// can't collide. querySwitchIndexLoop's batched query will resolve it.
 		marker = sc.readGate.nextReadMarker()
+	} else if stamp, ok := sc.claimReadyStamp(marker); ok {
+		waits.ready.Inc()
+		return stamp.index, uint64(stamp.term), nil
 	}
 
 	ch := make(chan switchStamp, 1)
@@ -1252,6 +1363,30 @@ func (sc *UdpSidechannel) WaitForReadGate(ctx context.Context, marker uint64) (i
 		sc.readGate.pending.Delete(marker)
 		return 0, 0, ctx.Err()
 	}
+}
+
+// claimReadyStamp is the gate's fast path for a client marker: it claims the
+// marker's stamp if it has already arrived, with no channel, no pending entry
+// and no timer. It looks in resolved, and if the stamp is not there, drains the
+// listener (drainListener) and looks again.
+//
+// It changes nothing the gate relies on. A stamp it claims was stored by
+// updateSwitchIndex for this marker, after every check, exactly as one the
+// slow path's take would claim; markers are unique per read (SAFE-7), so it
+// was taken after this read began (I2). It only takes from resolved and never
+// registers, so it cannot race the slow path's pending.Store / resolved.take
+// double check, which runs unchanged when it misses.
+//
+// Server-minted markers skip it: nothing stores them in resolved (the
+// MsgReadIndex arm drops their namespace, and batch releases go through
+// pending), so neither a take nor a drain can find their stamp.
+func (sc *UdpSidechannel) claimReadyStamp(marker uint64) (switchStamp, bool) {
+	if stamp, ok := sc.readGate.resolved.take(marker); ok {
+		return stamp, true
+	}
+	sc.drainListener()
+	// Taken again even if the drain read nothing: readLoop may have stored it meanwhile.
+	return sc.readGate.resolved.take(marker)
 }
 
 func (sc *UdpSidechannel) LatestSwitchIndex() uint64 {
