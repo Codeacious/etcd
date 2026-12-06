@@ -217,6 +217,17 @@ var (
 		Help:      "Sidechannel messages dropped because the send queue was full.",
 	})
 
+	sidechannelSent = prometheus.NewCounterVec(prometheus.CounterOpts{
+		Namespace: "etcd",
+		Subsystem: "network",
+		Name:      "sidechannel_sent_total",
+		Help: "Sidechannel messages written to the socket, by kind: write (a MsgApp copy to the switch), " +
+			"refresh (a re-seed, idle refresh or lease-grant re-arm; also a write), ask (a mirrored " +
+			"MsgAskAckIndex) and query (a follower's batched read-gate query). The switch answers every " +
+			"write, refresh and ask with a reply or a NACK (sidechannel_replies_total, sidechannel_nacks_total), " +
+			"so writes + refreshes + asks minus replies and NACKs is what was lost on the way to or from the switch.",
+	}, []string{"kind"})
+
 	sidechannelZeroAnswers = prometheus.NewCounter(prometheus.CounterOpts{
 		Namespace: "etcd",
 		Subsystem: "network",
@@ -249,6 +260,11 @@ var (
 	nacksStale   = sidechannelNacks.WithLabelValues("stale")
 	nacksInvalid = sidechannelNacks.WithLabelValues("invalid")
 
+	sentWrite   = sidechannelSent.WithLabelValues("write")
+	sentRefresh = sidechannelSent.WithLabelValues("refresh")
+	sentAsk     = sidechannelSent.WithLabelValues("ask")
+	sentQuery   = sidechannelSent.WithLabelValues("query")
+
 	gateWaitsClient = newGateWaits("client")
 	gateWaitsServer = newGateWaits("server")
 )
@@ -268,6 +284,7 @@ func init() {
 	prometheus.MustRegister(sidechannelCredits)
 	prometheus.MustRegister(sidechannelNacks)
 	prometheus.MustRegister(sidechannelSendDropped)
+	prometheus.MustRegister(sidechannelSent)
 	prometheus.MustRegister(sidechannelZeroAnswers)
 	prometheus.MustRegister(sidechannelGateWaits)
 }

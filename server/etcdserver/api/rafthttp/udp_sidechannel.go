@@ -14,9 +14,11 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/prometheus/client_golang/prometheus"
+	"go.uber.org/zap"
+
 	"go.etcd.io/etcd/client/pkg/v3/types"
 	"go.etcd.io/raft/v3/raftpb"
-	"go.uber.org/zap"
 )
 
 const (
@@ -253,6 +255,25 @@ type switchState struct {
 	// carrying it are credited. It is per switch, not per path: a path that
 	// has not yet seen a reboot must not keep crediting the dead boot's replies.
 	bootID uint32 // atomic
+
+	// updated is set by a nonzero, boot-matching reply on any path through
+	// this switch: its one register holds this boot's state.
+	// RefreshIdleSwitches clears it on each tick and refreshes the holders
+	// behind a switch that has not answered since the previous tick.
+	updated uint32 // atomic
+
+	// sentMu guards the (term, high-water mark) last written to this switch
+	// by a MsgApp copy on any path through it, which dedupes MsgApp copies.
+	// Every write carries the node-wide high-water mark and the switch keeps
+	// one register, so once one follower's copy has written (term, mark), the
+	// copies to the other followers behind the same switch would only write it
+	// again (2026-12-03: one write per switch per append, not one per path).
+	// Keyed on the term too: a re-elected leader must write in its new term
+	// even if its high-water mark has not moved. Cleared when a new boot ID is
+	// adopted, so the next copy writes under it.
+	sentMu            sync.Mutex
+	lastSentTerm      uint64
+	lastSentHighWater uint64
 }
 
 // switchFor returns the shared state of the switch with the given magic.
@@ -267,19 +288,10 @@ type udpPeerInfo struct {
 	magic    uint16
 	conn     *net.UDPConn
 	refcount int
-	// Atomic bool tracking if we know the switch's saved proposed index on this path
-	// has been updated within the last RefreshIdleSwitches interval
-	switchUpdated uint32
 	// sw is the switch this path crosses, shared with every other path
-	// advertising the same magic.
+	// advertising the same magic. Its boot ID, its answered flag and the MsgApp
+	// dedupe live there: the switch has one register for all of its paths.
 	sw *switchState
-
-	// sentMu guards the (term, high-water mark) last written on this path,
-	// which dedupes MsgApp copies. Keyed on the term too: a re-elected leader
-	// must write in its new term even if its high-water mark has not moved.
-	sentMu            sync.Mutex
-	lastSentTerm      uint64
-	lastSentHighWater uint64
 }
 
 // raiseOnCopy records a MsgApp copy ending at end in term, and returns the
@@ -307,23 +319,24 @@ func (sc *UdpSidechannel) writeState() (highWater, leaderTerm uint64) {
 	return sc.highWater, sc.leaderTerm
 }
 
-// recordLastSent records a MsgApp copy of (term, highWater) on this path and
-// reports whether it is newer than the last one written.
-func (p *udpPeerInfo) recordLastSent(term, highWater uint64) bool {
-	p.sentMu.Lock()
-	defer p.sentMu.Unlock()
-	if term < p.lastSentTerm || (term == p.lastSentTerm && highWater <= p.lastSentHighWater) {
+// recordLastSent records a MsgApp copy of (term, highWater) to this switch, on
+// whichever path, and reports whether it is newer than the last one written.
+func (s *switchState) recordLastSent(term, highWater uint64) bool {
+	s.sentMu.Lock()
+	defer s.sentMu.Unlock()
+	if term < s.lastSentTerm || (term == s.lastSentTerm && highWater <= s.lastSentHighWater) {
 		return false
 	}
-	p.lastSentTerm, p.lastSentHighWater = term, highWater
+	s.lastSentTerm, s.lastSentHighWater = term, highWater
 	return true
 }
 
-// resetLastSent forgets the last write on this path, so the next MsgApp copy goes out.
-func (p *udpPeerInfo) resetLastSent() {
-	p.sentMu.Lock()
-	defer p.sentMu.Unlock()
-	p.lastSentTerm, p.lastSentHighWater = 0, 0
+// resetLastSent forgets the last write to this switch, so the next MsgApp copy
+// on any path through it goes out.
+func (s *switchState) resetLastSent() {
+	s.sentMu.Lock()
+	defer s.sentMu.Unlock()
+	s.lastSentTerm, s.lastSentHighWater = 0, 0
 }
 
 type udpSidechannelMsg struct {
@@ -331,6 +344,9 @@ type udpSidechannelMsg struct {
 	conn   *net.UDPConn
 	remote *net.UDPAddr
 	peerID types.ID
+	// sent is the sidechannel_sent_total child counted once the socket
+	// write succeeds (nil: not counted).
+	sent prometheus.Counter
 }
 
 type SwitchReadGate struct {
@@ -707,8 +723,9 @@ func (sc *UdpSidechannel) creditSwitchReply(peer *udpPeerInfo, m sidechannelMsg)
 		repliesNoValue.Inc()
 		return
 	}
-	// Mark the switch as updated (i.e. not freshly rebooted/wiped).
-	atomic.StoreUint32(&peer.switchUpdated, 1)
+	// Mark the switch as updated (i.e. not freshly rebooted/wiped), for every
+	// path through it: they share its one register.
+	atomic.StoreUint32(&peer.sw.updated, 1)
 	credit := min(m.value, highWater)
 	if credit == 0 {
 		repliesNoMark.Inc()
@@ -766,8 +783,8 @@ func (sc *UdpSidechannel) injectCredit(to, from, index uint64, term uint32) {
 // the boot ID this node currently believes, i.e. it refutes the current
 // belief. A NACK delayed from an earlier boot answers an older belief and is
 // ignored; adopting it would roll every path back to a dead boot. On adoption
-// the dedupe state of every path crossing the switch is cleared, so their next
-// MsgApp copies go out under the new boot ID.
+// the switch's MsgApp dedupe is cleared, so the next MsgApp copy on any path
+// through it goes out under the new boot ID.
 //
 // Then, if the NACK's boot ID is current, the path is re-seeded with the
 // high-water mark: a switch accepts no write, and so stamps nothing usable,
@@ -788,12 +805,7 @@ func (sc *UdpSidechannel) handleSwitchNack(peer *udpPeerInfo, m sidechannelMsg) 
 			zap.String("peerID", peer.id.String()),
 			zap.Uint16("magic", peer.magic),
 			zap.Uint32("bootID", m.bootID))
-		sc.peers.Range(func(_, v any) bool {
-			if p := v.(*udpPeerInfo); p.sw == sw {
-				p.resetLastSent()
-			}
-			return true
-		})
+		sw.resetLastSent()
 	}
 	switch {
 	case m.bootID != atomic.LoadUint32(&sw.bootID):
@@ -821,6 +833,8 @@ func (sc *UdpSidechannel) sendLoop() {
 				sc.lg.Warn("failed to send UDP sidechannel message",
 					zap.String("peerID", msg.peerID.String()),
 					zap.Error(err))
+			} else if msg.sent != nil {
+				msg.sent.Inc()
 			}
 		case <-sc.ctx.Done():
 			return
@@ -874,15 +888,23 @@ func (sc *UdpSidechannel) ProcessOutgoingMessage(m *raftpb.Message) {
 		// must cover all of them (SAFE-1). The term is the MsgApp's own, a term
 		// in which this node was leader; never the node's current term, which a
 		// deposed leader may already have advanced.
+		//
+		// The dedupe is per switch: the copies of one append to the followers
+		// behind a switch all carry the same (term, mark), so only the first
+		// writes, and its reply credits every lease holder behind the switch
+		// (credit-all, creditSwitchReply). A lost write or reply is made up by
+		// the next append's write, the ack asks' reflections, or the idle refresh.
 		bootID := atomic.LoadUint32(&peer.sw.bootID) // before the high-water mark; see switchWrite
 		testHookBetweenBootAndHighWater()
 		highWater, ok := sc.raiseOnCopy(m.Index+uint64(len(m.Entries)), m.Term)
-		if !ok || !peer.recordLastSent(m.Term, highWater) {
+		if !ok || !peer.sw.recordLastSent(m.Term, highWater) {
 			return
 		}
-		sc.enqueue(sc.switchWrite(peer, bootID, highWater, m.Term))
+		w := sc.switchWrite(peer, bootID, highWater, m.Term)
+		w.sent = sentWrite
+		sc.enqueue(w)
 	case raftpb.MsgAskAckIndex:
-		sc.enqueue(udpSidechannelMsg{conn: peer.conn, remote: peer.remote, peerID: peer.id,
+		sc.enqueue(udpSidechannelMsg{conn: peer.conn, remote: peer.remote, peerID: peer.id, sent: sentAsk,
 			msg: sidechannelMsg{
 				magic:   peer.magic,
 				msgType: byte(raftpb.MsgAskAckIndex),
@@ -910,6 +932,10 @@ func (sc *UdpSidechannel) ProcessOutgoingMessage(m *raftpb.Message) {
 // is moot until it gets one, and a lease grant re-arms the path anyway
 // via the MsgAskReadLeaseResp hook in ProcessOutgoingMessage.
 func (sc *UdpSidechannel) RefreshIdleSwitches(holders []uint64) {
+	// Whether each switch reported holding nonzero register state since the
+	// previous call, read and cleared once per switch: a reply on any path
+	// through a switch speaks for all of its paths.
+	var answered map[*switchState]bool
 	for _, id := range holders {
 		v, ok := sc.peers.Load(types.ID(id))
 		if !ok {
@@ -918,10 +944,18 @@ func (sc *UdpSidechannel) RefreshIdleSwitches(holders []uint64) {
 		peer := v.(*udpPeerInfo)
 
 		// If this peer's switch reported holding nonzero register state since the
-		// last check, clear the flag and skip.
-		// Note that a successful refresh's own reflection is nonzero and will set the flag,
-		// so a healthy idle peer is refreshed every OTHER tick.
-		if atomic.SwapUint32(&peer.switchUpdated, 0) == 1 {
+		// last check, skip. Note that a successful refresh's own reflection is
+		// nonzero and will set the flag, so a healthy idle switch's holders are
+		// refreshed every OTHER tick.
+		if answered == nil {
+			answered = make(map[*switchState]bool, 1)
+		}
+		a, seen := answered[peer.sw]
+		if !seen {
+			a = atomic.SwapUint32(&peer.sw.updated, 0) == 1
+			answered[peer.sw] = a
+		}
+		if a {
 			continue
 		}
 		sc.refreshPeerSwitch(peer)
@@ -940,7 +974,9 @@ func (sc *UdpSidechannel) refreshPeerSwitch(peer *udpPeerInfo) {
 		// Never tapped anything; nothing to restore.
 		return
 	}
-	sc.enqueue(sc.switchWrite(peer, bootID, highWater, leaderTerm))
+	w := sc.switchWrite(peer, bootID, highWater, leaderTerm)
+	w.sent = sentRefresh
+	sc.enqueue(w)
 }
 
 // testHookBetweenBootAndHighWater runs between a write's boot ID load and its
@@ -1108,6 +1144,7 @@ func (sc *UdpSidechannel) QuerySwitchIndex(marker uint64) error {
 			zap.Error(err))
 		return err
 	} else {
+		sentQuery.Inc()
 		sc.lg.Debug("sent QuerySwitchIndex UDP message",
 			zap.String("peerID", peer.id.String()),
 			zap.Uint64("marker", marker))

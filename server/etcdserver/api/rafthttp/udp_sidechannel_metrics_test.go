@@ -121,3 +121,52 @@ func TestSidechannelGateWaitCounters(t *testing.T) {
 		}
 	})
 }
+
+// waitCounter waits until c has risen by want since before; the sidechannel
+// counts a message on its send goroutine, after the socket write returns.
+func waitCounter(t *testing.T, what string, c prometheus.Counter, before, want float64) {
+	t.Helper()
+	deadline := time.Now().Add(2 * time.Second)
+	for {
+		got := testutil.ToFloat64(c) - before
+		if got == want {
+			return
+		}
+		if got > want || time.Now().After(deadline) {
+			t.Fatalf("%s rose by %v, want %v", what, got, want)
+		}
+		time.Sleep(time.Millisecond)
+	}
+}
+
+// TestSidechannelSentCounters: every message written to the socket is counted
+// once by kind, so a cell can compare writes + refreshes + asks with the
+// replies and NACKs that came back.
+func TestSidechannelSentCounters(t *testing.T) {
+	sw := newFakeSwitch(t)
+	leader, lr := newSafe1Leader(t, sw)
+	w0, r0, a0, q0 := testutil.ToFloat64(sentWrite), testutil.ToFloat64(sentRefresh), testutil.ToFloat64(sentAsk), testutil.ToFloat64(sentQuery)
+
+	// A tap: its write is NACKed (no boot ID known yet), and the re-seed, a
+	// refresh, is credited.
+	tapMsgApp(leader, 2, 5, 99, 1)
+	lr.next(t)
+	waitCounter(t, "writes sent", sentWrite, w0, 1)
+	waitCounter(t, "refreshes sent", sentRefresh, r0, 1)
+
+	// A mirrored ask, answered with the register and credited.
+	ask := raftpb.Message{Type: raftpb.MsgAskAckIndex, To: 3}
+	leader.ProcessOutgoingMessage(&ask)
+	lr.next(t)
+	waitCounter(t, "asks sent", sentAsk, a0, 1)
+
+	// A follower's read-gate query, written from the listener.
+	if err := leader.QuerySwitchIndex(1<<32 | 1); err != nil {
+		t.Fatal(err)
+	}
+	waitCounter(t, "queries sent", sentQuery, q0, 1)
+
+	// Nothing else went out.
+	waitCounter(t, "writes sent", sentWrite, w0, 1)
+	waitCounter(t, "refreshes sent", sentRefresh, r0, 1)
+}

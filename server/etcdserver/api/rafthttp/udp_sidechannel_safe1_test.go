@@ -325,8 +325,8 @@ func TestReplyFromOtherBootNotCredited(t *testing.T) {
 	if sc.highWater != 100 {
 		t.Fatalf("high-water mark moved to %d", sc.highWater)
 	}
-	if atomic.LoadUint32(&peer.switchUpdated) != 0 {
-		t.Fatal("a reply from another boot marked the path healthy")
+	if atomic.LoadUint32(&peer.sw.updated) != 0 {
+		t.Fatal("a reply from another boot marked the switch as answered")
 	}
 	if got := atomic.LoadUint32(&peer.sw.bootID); got != testBootID {
 		t.Fatalf("switch boot ID changed to %#x", got)
@@ -389,8 +389,8 @@ func TestLateReplyOnUnrebootedPathDropped(t *testing.T) {
 	// B's pre-reboot reply, delayed, arrives on B's path.
 	sc.handleUdpSidechannelMsg(encodeAskAckIndexResp(sc, 3, 105), b) // carries the dead testBootID
 	lr.none(t, 20*time.Millisecond)
-	if atomic.LoadUint32(&b.switchUpdated) != 0 {
-		t.Fatal("a dead boot's reply marked B's path healthy")
+	if atomic.LoadUint32(&b.sw.updated) != 0 {
+		t.Fatal("a dead boot's reply marked the switch as answered")
 	}
 }
 
@@ -415,8 +415,8 @@ func TestDelayedNackDoesNotRollBack(t *testing.T) {
 }
 
 // TestAdoptionResetsDedupeOnSwitchPaths: once a switch's new boot ID is
-// adopted, every path through it must be able to write again, even if its
-// (term, high-water mark) was already written under the old boot.
+// adopted, the next copy on any path through it must write again, even if its
+// (term, high-water mark) was already written to the switch under the old boot.
 func TestAdoptionResetsDedupeOnSwitchPaths(t *testing.T) {
 	sc := newRefreshTestSidechannel(t)
 	a := addRefreshTestPeer(sc, 2)
@@ -558,19 +558,22 @@ func TestNackAdoptsBootAndReseeds(t *testing.T) {
 	}
 }
 
-// TestTapCarriesHighWaterMark: a lagging peer's MsgApp ends below what the
-// switch has already reflected for an up-to-date peer. Its write must carry
-// the node-wide high-water mark, not its own end index.
+// TestTapCarriesHighWaterMark: a lagging peer's MsgApp ends below what this
+// node has already written for an up-to-date peer. Its write must carry the
+// node-wide high-water mark, not its own end index. The lagging peer sits
+// behind another switch, which has not yet been written, so its copy writes.
 func TestTapCarriesHighWaterMark(t *testing.T) {
 	sc := newRefreshTestSidechannel(t)
 	addRefreshTestPeer(sc, 2)
-	addRefreshTestPeer(sc, 3)
+	lag := addRefreshTestPeer(sc, 3)
+	lag.magic, lag.sw = 0xBEEF, sc.switchFor(0xBEEF)
+	atomic.StoreUint32(&lag.sw.bootID, testBootID)
 
 	tapMsgApp(sc, 2, 5, 899, 1) // up to date: ends at 900
 	tapMsgApp(sc, 3, 5, 499, 1) // lagging: ends at 500
 	msgs := drain(sc)
 	if len(msgs) != 2 {
-		t.Fatalf("got %d writes, want 2", len(msgs))
+		t.Fatalf("got %d writes, want one per switch", len(msgs))
 	}
 	for _, m := range msgs {
 		w := decodeSidechannelMsg(m.msg[:])
@@ -695,9 +698,11 @@ func TestHighWaterStartsOverOnNewTerm(t *testing.T) {
 		t.Fatalf("write state (%d, %d), want (120, 7)", hw, term)
 	}
 
-	// Delayed copies from term 5, on this path and on one with no write yet
-	// (where the per-path dedupe would not catch it).
-	addRefreshTestPeer(sc, 3)
+	// Delayed copies from term 5, on this path and on one behind a switch with
+	// no write yet (where the switch's dedupe would not catch it).
+	other := addRefreshTestPeer(sc, 3)
+	other.magic, other.sw = 0xBEEF, sc.switchFor(0xBEEF)
+	atomic.StoreUint32(&other.sw.bootID, testBootID)
 	tapMsgApp(sc, 2, 5, 949, 1)
 	tapMsgApp(sc, 3, 5, 949, 1)
 	if msgs := drain(sc); len(msgs) != 0 {

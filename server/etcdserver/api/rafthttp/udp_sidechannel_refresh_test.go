@@ -120,13 +120,13 @@ func TestSwitchUpdatedFlagOnlySetByNonzero(t *testing.T) {
 	peer := addRefreshTestPeer(sc, 2)
 
 	sc.handleUdpSidechannelMsg(encodeAskAckIndexResp(sc, 2, 0), peer)
-	if got := atomic.LoadUint32(&peer.switchUpdated); got != 0 {
-		t.Fatalf("a zero answer marked the path as holding state (flag=%d); it is the condition the refresh repairs", got)
+	if got := atomic.LoadUint32(&peer.sw.updated); got != 0 {
+		t.Fatalf("a zero answer marked the switch as holding state (flag=%d); it is the condition the refresh repairs", got)
 	}
 
 	sc.handleUdpSidechannelMsg(encodeAskAckIndexResp(sc, 2, 500), peer)
-	if got := atomic.LoadUint32(&peer.switchUpdated); got != 1 {
-		t.Fatalf("a nonzero answer did not mark the path as holding state (flag=%d)", got)
+	if got := atomic.LoadUint32(&peer.sw.updated); got != 1 {
+		t.Fatalf("a nonzero answer did not mark the switch as holding state (flag=%d)", got)
 	}
 }
 
@@ -223,21 +223,21 @@ func TestGrantedLeaseRefreshesSwitch(t *testing.T) {
 }
 
 // TestGrantHookLeavesTapDedupeAlone guards the interaction that would break the
-// MsgApp tap: the refresh must not advance the path's (term, high-water mark),
+// MsgApp tap: the refresh must not advance the switch's (term, high-water mark),
 // or the next real tap would be deduped away.
 func TestGrantHookLeavesTapDedupeAlone(t *testing.T) {
 	sc := newRefreshTestSidechannel(t)
 	peer := addRefreshTestPeer(sc, 2)
 	sc.highWater, sc.leaderTerm = 500, 2
-	peer.lastSentTerm, peer.lastSentHighWater = 2, 400
+	peer.sw.lastSentTerm, peer.sw.lastSentHighWater = 2, 400
 
 	granted := raftpb.Message{Type: raftpb.MsgAskReadLeaseResp, To: 2, From: 1}
 	sc.ProcessOutgoingMessage(&granted)
 	drain(sc)
 
-	if peer.lastSentTerm != 2 || peer.lastSentHighWater != 400 {
+	if peer.sw.lastSentTerm != 2 || peer.sw.lastSentHighWater != 400 {
 		t.Fatalf("refresh moved the dedupe state to (%d, %d), want it untouched at (2, 400)",
-			peer.lastSentTerm, peer.lastSentHighWater)
+			peer.sw.lastSentTerm, peer.sw.lastSentHighWater)
 	}
 
 	// A real tap at a higher index must still go out.
